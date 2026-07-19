@@ -1,42 +1,52 @@
-# Snapjaw Level Token
+# Snapjaw Adventurer's Charter
 
-A standalone SQL module for TurtleWoW-compatible servers that adds a configurable token for advancing a character to a target level.
+A standalone SQL module for TurtleWoW-compatible servers that gives newly created characters an Adventurer's Charter.
 
-The default configuration advances an eligible character to level 15.
+The Charter can be handed to an Expedition Registrar to grant enough quest experience to advance from a configurable starting level to a configurable target level. The default configuration advances a level-1 character to level 15.
 
 ## Features
 
-- Adds a custom level token item
-- Configurable target level
-- Prevents use when the character is already at or above the target level
-- Designed for the Snapjaw TurtleWoW server project
-- Distributed as a single SQL installation file
+- Adds the Adventurer's Charter item
+- Adds an Expedition Registrar NPC
+- Adds a configurable hand-in quest
+- Calculates the XP required for the configured target level
+- Configurable quest XP rate
+- Optional starter bag
+- Safe, rerunnable installation
+- Validates custom IDs and structural templates before installation
 
 ## Installation
 
-Import:
+Review the configuration sections at the beginning of:
 
 ```text
 sql/install.sql
 
-into the TurtleWoW world database.
-
-Example:
+Then import the file into the TurtleWoW world database:
 
 mysql -u USER -p DATABASE_NAME < sql/install.sql
 
-Review the configuration section at the beginning of the SQL file before importing it.
+Stop the world server and create a database backup before importing the module.
+
+Important configuration
+
+The configured quest XP rate must match Rate.XP.Quest in mangosd.conf.
+
+The default configuration uses:
+
+START_LEVEL  = 1
+TARGET_LEVEL = 15
+
+Starter item assignments affect newly created characters only.
 
 Snapjaw integration
 
 This repository can be included in Snapjaw as a Git submodule at:
 
-modules/snapjaw-level-token
+modules/snapjaw-adventurers-charter
 Compatibility
 
-Designed for the database structure used by the TurtleWoW server source supported by Snapjaw.
-
-Back up your database before installing or updating the module.
+Designed for the TurtleWoW/MaNGOS database structure used by the Snapjaw server project.
 
 License
 
