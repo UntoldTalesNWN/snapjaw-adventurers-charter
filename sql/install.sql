@@ -9,9 +9,10 @@ USE tw_world;
 --   Every newly created character receives:
 --     * Adventurer's Charter
 --
---   The Charter starts and completes a simple hand-in quest at an
---   Expedition Registrar. The reward is calculated to provide enough
---   quest XP to advance from START_LEVEL to TARGET_LEVEL.
+--   The Charter starts and completes a level-specific hand-in quest at an
+--   Expedition Registrar. One quest variant is generated for every level
+--   from START_LEVEL through TARGET_LEVEL - 1. Each variant awards the
+--   remaining quest XP needed to reach TARGET_LEVEL.
 --
 -- IMPORTANT
 --   * QUEST_XP_RATE must match Rate.XP.Quest in mangosd.conf.
@@ -34,18 +35,16 @@ USE tw_world;
 -- Must match Rate.XP.Quest in mangosd.conf.
 SET @QUEST_XP_RATE       := 10.0;
 
--- XP is summed for levels START_LEVEL through TARGET_LEVEL - 1.
+-- Every character level in this inclusive/exclusive range is supported.
+-- With the defaults, characters at levels 1 through 14 can use the Charter
+-- and are advanced to level 15.
 SET @START_LEVEL         := 1;
 SET @TARGET_LEVEL        := 15;
 
--- Levels at which the quest may be accepted.
--- Defaults preserve the original level-1-only behavior.
--- Raise MAX_ACCEPT_LEVEL only after confirming the desired in-game XP
--- behavior for characters who accept the quest at a later level.
-SET @MIN_ACCEPT_LEVEL    := 1;
-SET @MAX_ACCEPT_LEVEL    := 1;
-
 -- Custom IDs owned by this feature.
+-- CHARTER_QUEST_ID is the first ID in a consecutive quest-ID range. The
+-- installer creates TARGET_LEVEL - START_LEVEL quest variants. With the
+-- defaults, quest IDs 900001 through 900014 are used.
 -- Changing these after installation creates a second copy unless the old
 -- IDs are uninstalled first.
 SET @CHARTER_ITEM_ID     := 900001;
@@ -144,13 +143,12 @@ DELIMITER //
 
 CREATE PROCEDURE sp_tmp_adventurers_charter_preflight()
 BEGIN
-    DECLARE v_source_count          INT DEFAULT 0;
-    DECLARE v_xp_row_count          INT DEFAULT 0;
-    DECLARE v_valid_combo_count     INT DEFAULT 0;
-    DECLARE v_collision_count       INT DEFAULT 0;
-    DECLARE v_known_installation    TINYINT DEFAULT 0;
-    DECLARE v_total_base_xp         DECIMAL(20,0) DEFAULT 0;
-    DECLARE v_message               VARCHAR(255);
+    DECLARE v_source_count              INT DEFAULT 0;
+    DECLARE v_xp_row_count              INT DEFAULT 0;
+    DECLARE v_valid_combo_count         INT DEFAULT 0;
+    DECLARE v_foreign_collision_count   INT DEFAULT 0;
+    DECLARE v_total_base_xp             DECIMAL(20,0) DEFAULT 0;
+    DECLARE v_message                   VARCHAR(255);
 
     -- Basic setting validation.
     IF @QUEST_XP_RATE IS NULL OR @QUEST_XP_RATE <= 0 THEN
@@ -168,15 +166,9 @@ BEGIN
             SET MESSAGE_TEXT = 'Adventurers Charter: START_LEVEL and TARGET_LEVEL are invalid.';
     END IF;
 
-    IF @MIN_ACCEPT_LEVEL IS NULL
-       OR @MAX_ACCEPT_LEVEL IS NULL
-       OR @MIN_ACCEPT_LEVEL < 1
-       OR @MAX_ACCEPT_LEVEL < @MIN_ACCEPT_LEVEL
-       OR @MIN_ACCEPT_LEVEL <> FLOOR(@MIN_ACCEPT_LEVEL)
-       OR @MAX_ACCEPT_LEVEL <> FLOOR(@MAX_ACCEPT_LEVEL) THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Adventurers Charter: quest acceptance levels are invalid.';
-    END IF;
+    SET @EXPECTED_QUEST_VARIANTS := @TARGET_LEVEL - @START_LEVEL;
+    SET @CHARTER_QUEST_ID_LAST :=
+        @CHARTER_QUEST_ID + @EXPECTED_QUEST_VARIANTS - 1;
 
     IF @ALLOW_FOREIGN_ID_REPLACEMENT IS NULL
        OR @ALLOW_FOREIGN_ID_REPLACEMENT NOT IN (0, 1) THEN
@@ -189,16 +181,17 @@ BEGIN
        OR @REGISTRAR_NPC_ID IS NULL
        OR @CHARTER_ITEM_ID <= 0
        OR @CHARTER_QUEST_ID <= 0
-       OR @REGISTRAR_NPC_ID <= 0 THEN
+       OR @REGISTRAR_NPC_ID <= 0
+       OR @CHARTER_QUEST_ID_LAST > 2147483647 THEN
         SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Adventurers Charter: custom IDs must be positive integers.';
+            SET MESSAGE_TEXT = 'Adventurers Charter: custom IDs or calculated quest-ID range are invalid.';
     END IF;
 
     IF @CHARTER_ITEM_ID = @SOURCE_ITEM_ID
-       OR @CHARTER_QUEST_ID = @SOURCE_QUEST_ID
+       OR @SOURCE_QUEST_ID BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST
        OR @REGISTRAR_NPC_ID = @SOURCE_NPC_ID THEN
         SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Adventurers Charter: a custom ID must not equal its source template ID.';
+            SET MESSAGE_TEXT = 'Adventurers Charter: a custom ID or quest-ID range overlaps a source template ID.';
     END IF;
 
     -- Required source templates must exist exactly once.
@@ -258,76 +251,54 @@ BEGIN
     WHERE lvl >= @START_LEVEL
       AND lvl < @TARGET_LEVEL;
 
-    IF v_xp_row_count <> (@TARGET_LEVEL - @START_LEVEL) THEN
+    IF v_xp_row_count <> @EXPECTED_QUEST_VARIANTS THEN
         SET v_message = CONCAT(
-            'Adventurers Charter: expected ', (@TARGET_LEVEL - @START_LEVEL),
+            'Adventurers Charter: expected ', @EXPECTED_QUEST_VARIANTS,
             ' XP rows but found ', v_xp_row_count, '.'
         );
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_message;
     END IF;
 
-    SET @QUEST_REWARD_XP := CEIL(v_total_base_xp / @QUEST_XP_RATE);
-
-    -- Conservative signed-INT ceiling; comfortably above normal quest rewards.
-    IF @QUEST_REWARD_XP IS NULL
-       OR @QUEST_REWARD_XP < 1
-       OR @QUEST_REWARD_XP > 2147483647 THEN
+    IF v_total_base_xp < 1
+       OR CEIL(v_total_base_xp / @QUEST_XP_RATE) > 2147483647 THEN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = 'Adventurers Charter: calculated quest XP is outside the supported range.';
     END IF;
 
-    -- Recognize a normal rerun by the core relationship between the three IDs.
-    SELECT (
-        EXISTS (
-            SELECT 1 FROM item_template
-            WHERE entry = @CHARTER_ITEM_ID
-        )
-        AND EXISTS (
-            SELECT 1 FROM quest_template
-            WHERE entry = @CHARTER_QUEST_ID
-              AND ReqItemId1 = @CHARTER_ITEM_ID
-        )
-        AND EXISTS (
-            SELECT 1 FROM creature_template
-            WHERE entry = @REGISTRAR_NPC_ID
-        )
-        AND EXISTS (
-            SELECT 1 FROM creature_questrelation
-            WHERE id = @REGISTRAR_NPC_ID
-              AND quest = @CHARTER_QUEST_ID
-        )
-        AND EXISTS (
-            SELECT 1 FROM creature_involvedrelation
-            WHERE id = @REGISTRAR_NPC_ID
-              AND quest = @CHARTER_QUEST_ID
-        )
-    ) INTO v_known_installation;
-
-    -- Detect existing rows that use feature-owned IDs but do not form a known
-    -- installation. This catches accidental collisions and failed partial runs.
+    -- Reject unrelated rows in the IDs owned by this feature. Recognizable
+    -- rows from version 1.0/1.1 or a previous level-range installation are
+    -- allowed and will be replaced safely by the rerunnable installer.
     SELECT
-          (SELECT COUNT(*) FROM item_template
-           WHERE entry = @CHARTER_ITEM_ID)
-        + (SELECT COUNT(*) FROM quest_template
-           WHERE entry = @CHARTER_QUEST_ID)
-        + (SELECT COUNT(*) FROM creature_template
-           WHERE entry = @REGISTRAR_NPC_ID)
-        + (SELECT COUNT(*) FROM creature
-           WHERE id = @REGISTRAR_NPC_ID)
-        + (SELECT COUNT(*) FROM creature_questrelation
-           WHERE id = @REGISTRAR_NPC_ID OR quest = @CHARTER_QUEST_ID)
-        + (SELECT COUNT(*) FROM creature_involvedrelation
-           WHERE id = @REGISTRAR_NPC_ID OR quest = @CHARTER_QUEST_ID)
-        + (SELECT COUNT(*) FROM playercreateinfo_item
-           WHERE itemid = @CHARTER_ITEM_ID)
-    INTO v_collision_count;
+          (SELECT COUNT(*)
+           FROM item_template
+           WHERE entry = @CHARTER_ITEM_ID
+             AND COALESCE(name, '') <> @CHARTER_ITEM_NAME)
+        + (SELECT COUNT(*)
+           FROM quest_template
+           WHERE entry BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST
+             AND NOT (
+                 ReqItemId1 = @CHARTER_ITEM_ID
+                 AND COALESCE(Title, '') = @QUEST_TITLE
+             ))
+        + (SELECT COUNT(*)
+           FROM creature_template
+           WHERE entry = @REGISTRAR_NPC_ID
+             AND COALESCE(name, '') <> @REGISTRAR_NAME)
+        + (SELECT COUNT(*)
+           FROM creature_questrelation
+           WHERE quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST
+             AND id <> @REGISTRAR_NPC_ID)
+        + (SELECT COUNT(*)
+           FROM creature_involvedrelation
+           WHERE quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST
+             AND id <> @REGISTRAR_NPC_ID)
+    INTO v_foreign_collision_count;
 
-    IF v_collision_count > 0
-       AND v_known_installation = 0
+    IF v_foreign_collision_count > 0
        AND @ALLOW_FOREIGN_ID_REPLACEMENT = 0 THEN
         SET v_message = CONCAT(
-            'Configured IDs have ', v_collision_count,
-            ' related row(s) without a complete prior install. Use unused IDs or set the override to 1.'
+            'Configured IDs contain ', v_foreign_collision_count,
+            ' unrelated row(s). Use unused IDs or set the override to 1.'
         );
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_message;
     END IF;
@@ -337,7 +308,6 @@ DELIMITER ;
 
 CALL sp_tmp_adventurers_charter_preflight();
 DROP PROCEDURE IF EXISTS sp_tmp_adventurers_charter_preflight;
-
 
 -- =====================================================================
 -- 5. BUILD THE NEW RECORDS IN TEMPORARY TABLES
@@ -364,6 +334,41 @@ FROM tmp_charter_starter_combinations;
 SELECT COUNT(*) INTO @EXPECTED_REGISTRAR_SPAWNS
 FROM tmp_charter_spawns
 WHERE enabled = 1;
+
+
+-- Level-specific quest variants ---------------------------------------
+-- Each character level receives its own exact-level quest variant. This
+-- prevents the core's normal gray-quest XP reduction from changing the
+-- intended boost and lets every supported character reach TARGET_LEVEL.
+DROP TEMPORARY TABLE IF EXISTS tmp_charter_levels;
+
+CREATE TEMPORARY TABLE tmp_charter_levels (
+    accept_level        SMALLINT UNSIGNED NOT NULL,
+    quest_id            INT UNSIGNED      NOT NULL,
+    base_xp_to_target   BIGINT UNSIGNED   NOT NULL,
+    stored_reward_xp    INT UNSIGNED      NOT NULL,
+    PRIMARY KEY (accept_level),
+    UNIQUE KEY uq_tmp_charter_levels_quest (quest_id)
+);
+
+INSERT INTO tmp_charter_levels (
+    accept_level,
+    quest_id,
+    base_xp_to_target,
+    stored_reward_xp
+)
+SELECT
+    current_level.lvl,
+    @CHARTER_QUEST_ID + (current_level.lvl - @START_LEVEL),
+    SUM(required_level.xp_for_next_level),
+    CEIL(SUM(required_level.xp_for_next_level) / @QUEST_XP_RATE)
+FROM player_xp_for_level AS current_level
+JOIN player_xp_for_level AS required_level
+  ON required_level.lvl >= current_level.lvl
+ AND required_level.lvl < @TARGET_LEVEL
+WHERE current_level.lvl >= @START_LEVEL
+  AND current_level.lvl < @TARGET_LEVEL
+GROUP BY current_level.lvl;
 
 
 -- Item template --------------------------------------------------------
@@ -468,160 +473,174 @@ SET
     script_name          = '';
 
 
--- Quest template -------------------------------------------------------
+-- Quest templates ------------------------------------------------------
 -- The complete reward/objective set is cleared explicitly so that no reward,
 -- reputation, spell, script or objective leaks in from SOURCE_QUEST_ID.
+--
+-- The temporary table initially drops its inherited primary key so the source
+-- quest can be copied once per supported level. A helper column associates
+-- each copied row with its level; the helper is removed before installation.
 DROP TEMPORARY TABLE IF EXISTS tmp_charter_quest;
 CREATE TEMPORARY TABLE tmp_charter_quest LIKE quest_template;
+ALTER TABLE tmp_charter_quest DROP PRIMARY KEY;
+ALTER TABLE tmp_charter_quest
+    ADD COLUMN charter_accept_level SMALLINT UNSIGNED NOT NULL DEFAULT 0;
 
 INSERT INTO tmp_charter_quest
-SELECT *
-FROM quest_template
-WHERE entry = @SOURCE_QUEST_ID;
+SELECT
+    source_quest.*,
+    levels.accept_level
+FROM quest_template AS source_quest
+CROSS JOIN tmp_charter_levels AS levels
+WHERE source_quest.entry = @SOURCE_QUEST_ID;
 
-UPDATE tmp_charter_quest
+UPDATE tmp_charter_quest AS charter_quest
+JOIN tmp_charter_levels AS levels
+  ON levels.accept_level = charter_quest.charter_accept_level
 SET
-    entry                     = @CHARTER_QUEST_ID,
-    Method                    = 2,
-    ZoneOrSort                = 0,
-    MinLevel                  = @MIN_ACCEPT_LEVEL,
-    MaxLevel                  = @MAX_ACCEPT_LEVEL,
-    QuestLevel                = @START_LEVEL,
-    Type                      = 0,
-    RequiredClasses           = 0,
-    RequiredRaces             = 0,
-    RequiredSkill             = 0,
-    RequiredSkillValue        = 0,
-    RequiredCondition         = 0,
-    RepObjectiveFaction       = 0,
-    RepObjectiveValue         = 0,
-    RequiredMinRepFaction     = 0,
-    RequiredMinRepValue       = 0,
-    RequiredMaxRepFaction     = 0,
-    RequiredMaxRepValue       = 0,
-    SuggestedPlayers          = 0,
-    LimitTime                 = 0,
-    QuestFlags                = 8,
-    SpecialFlags              = 0,
-    PrevQuestId               = 0,
-    NextQuestId               = 0,
-    ExclusiveGroup            = 0,
-    NextQuestInChain          = 0,
-    SrcItemId                 = 0,
-    SrcItemCount              = 0,
-    SrcSpell                  = 0,
+    charter_quest.entry                     = levels.quest_id,
+    charter_quest.Method                    = 2,
+    charter_quest.ZoneOrSort                = 0,
+    charter_quest.MinLevel                  = levels.accept_level,
+    charter_quest.MaxLevel                  = levels.accept_level,
+    charter_quest.QuestLevel                = levels.accept_level,
+    charter_quest.Type                      = 0,
+    charter_quest.RequiredClasses           = 0,
+    charter_quest.RequiredRaces             = 0,
+    charter_quest.RequiredSkill             = 0,
+    charter_quest.RequiredSkillValue        = 0,
+    charter_quest.RequiredCondition         = 0,
+    charter_quest.RepObjectiveFaction       = 0,
+    charter_quest.RepObjectiveValue         = 0,
+    charter_quest.RequiredMinRepFaction     = 0,
+    charter_quest.RequiredMinRepValue       = 0,
+    charter_quest.RequiredMaxRepFaction     = 0,
+    charter_quest.RequiredMaxRepValue       = 0,
+    charter_quest.SuggestedPlayers          = 0,
+    charter_quest.LimitTime                 = 0,
+    charter_quest.QuestFlags                = 8,
+    charter_quest.SpecialFlags              = 0,
+    charter_quest.PrevQuestId               = 0,
+    charter_quest.NextQuestId               = 0,
+    charter_quest.ExclusiveGroup            = 0,
+    charter_quest.NextQuestInChain          = 0,
+    charter_quest.SrcItemId                 = 0,
+    charter_quest.SrcItemCount              = 0,
+    charter_quest.SrcSpell                  = 0,
 
-    Title                     = @QUEST_TITLE,
-    Details                   = @QUEST_DETAILS,
-    Objectives                = @QUEST_OBJECTIVES,
-    OfferRewardText           = @QUEST_OFFER_REWARD_TEXT,
-    RequestItemsText          = @QUEST_REQUEST_ITEMS_TEXT,
-    EndText                   = '',
-    ObjectiveText1            = @QUEST_OBJECTIVE_TEXT_1,
-    ObjectiveText2            = '',
-    ObjectiveText3            = '',
-    ObjectiveText4            = '',
+    charter_quest.Title                     = @QUEST_TITLE,
+    charter_quest.Details                   = @QUEST_DETAILS,
+    charter_quest.Objectives                = @QUEST_OBJECTIVES,
+    charter_quest.OfferRewardText           = @QUEST_OFFER_REWARD_TEXT,
+    charter_quest.RequestItemsText          = @QUEST_REQUEST_ITEMS_TEXT,
+    charter_quest.EndText                   = '',
+    charter_quest.ObjectiveText1            = @QUEST_OBJECTIVE_TEXT_1,
+    charter_quest.ObjectiveText2            = '',
+    charter_quest.ObjectiveText3            = '',
+    charter_quest.ObjectiveText4            = '',
 
-    ReqItemId1                = @CHARTER_ITEM_ID,
-    ReqItemId2                = 0,
-    ReqItemId3                = 0,
-    ReqItemId4                = 0,
-    ReqItemCount1             = 1,
-    ReqItemCount2             = 0,
-    ReqItemCount3             = 0,
-    ReqItemCount4             = 0,
+    charter_quest.ReqItemId1                = @CHARTER_ITEM_ID,
+    charter_quest.ReqItemId2                = 0,
+    charter_quest.ReqItemId3                = 0,
+    charter_quest.ReqItemId4                = 0,
+    charter_quest.ReqItemCount1             = 1,
+    charter_quest.ReqItemCount2             = 0,
+    charter_quest.ReqItemCount3             = 0,
+    charter_quest.ReqItemCount4             = 0,
 
-    ReqSourceId1              = 0,
-    ReqSourceId2              = 0,
-    ReqSourceId3              = 0,
-    ReqSourceId4              = 0,
-    ReqSourceCount1           = 0,
-    ReqSourceCount2           = 0,
-    ReqSourceCount3           = 0,
-    ReqSourceCount4           = 0,
+    charter_quest.ReqSourceId1              = 0,
+    charter_quest.ReqSourceId2              = 0,
+    charter_quest.ReqSourceId3              = 0,
+    charter_quest.ReqSourceId4              = 0,
+    charter_quest.ReqSourceCount1           = 0,
+    charter_quest.ReqSourceCount2           = 0,
+    charter_quest.ReqSourceCount3           = 0,
+    charter_quest.ReqSourceCount4           = 0,
 
-    ReqCreatureOrGOId1        = 0,
-    ReqCreatureOrGOId2        = 0,
-    ReqCreatureOrGOId3        = 0,
-    ReqCreatureOrGOId4        = 0,
-    ReqCreatureOrGOCount1     = 0,
-    ReqCreatureOrGOCount2     = 0,
-    ReqCreatureOrGOCount3     = 0,
-    ReqCreatureOrGOCount4     = 0,
+    charter_quest.ReqCreatureOrGOId1        = 0,
+    charter_quest.ReqCreatureOrGOId2        = 0,
+    charter_quest.ReqCreatureOrGOId3        = 0,
+    charter_quest.ReqCreatureOrGOId4        = 0,
+    charter_quest.ReqCreatureOrGOCount1     = 0,
+    charter_quest.ReqCreatureOrGOCount2     = 0,
+    charter_quest.ReqCreatureOrGOCount3     = 0,
+    charter_quest.ReqCreatureOrGOCount4     = 0,
 
-    ReqSpellCast1             = 0,
-    ReqSpellCast2             = 0,
-    ReqSpellCast3             = 0,
-    ReqSpellCast4             = 0,
+    charter_quest.ReqSpellCast1             = 0,
+    charter_quest.ReqSpellCast2             = 0,
+    charter_quest.ReqSpellCast3             = 0,
+    charter_quest.ReqSpellCast4             = 0,
 
-    RewChoiceItemId1          = 0,
-    RewChoiceItemId2          = 0,
-    RewChoiceItemId3          = 0,
-    RewChoiceItemId4          = 0,
-    RewChoiceItemId5          = 0,
-    RewChoiceItemId6          = 0,
-    RewChoiceItemCount1       = 0,
-    RewChoiceItemCount2       = 0,
-    RewChoiceItemCount3       = 0,
-    RewChoiceItemCount4       = 0,
-    RewChoiceItemCount5       = 0,
-    RewChoiceItemCount6       = 0,
+    charter_quest.RewChoiceItemId1          = 0,
+    charter_quest.RewChoiceItemId2          = 0,
+    charter_quest.RewChoiceItemId3          = 0,
+    charter_quest.RewChoiceItemId4          = 0,
+    charter_quest.RewChoiceItemId5          = 0,
+    charter_quest.RewChoiceItemId6          = 0,
+    charter_quest.RewChoiceItemCount1       = 0,
+    charter_quest.RewChoiceItemCount2       = 0,
+    charter_quest.RewChoiceItemCount3       = 0,
+    charter_quest.RewChoiceItemCount4       = 0,
+    charter_quest.RewChoiceItemCount5       = 0,
+    charter_quest.RewChoiceItemCount6       = 0,
 
-    RewItemId1                = 0,
-    RewItemId2                = 0,
-    RewItemId3                = 0,
-    RewItemId4                = 0,
-    RewItemCount1             = 0,
-    RewItemCount2             = 0,
-    RewItemCount3             = 0,
-    RewItemCount4             = 0,
+    charter_quest.RewItemId1                = 0,
+    charter_quest.RewItemId2                = 0,
+    charter_quest.RewItemId3                = 0,
+    charter_quest.RewItemId4                = 0,
+    charter_quest.RewItemCount1             = 0,
+    charter_quest.RewItemCount2             = 0,
+    charter_quest.RewItemCount3             = 0,
+    charter_quest.RewItemCount4             = 0,
 
-    RewRepFaction1            = 0,
-    RewRepFaction2            = 0,
-    RewRepFaction3            = 0,
-    RewRepFaction4            = 0,
-    RewRepFaction5            = 0,
-    RewRepValue1              = 0,
-    RewRepValue2              = 0,
-    RewRepValue3              = 0,
-    RewRepValue4              = 0,
-    RewRepValue5              = 0,
+    charter_quest.RewRepFaction1            = 0,
+    charter_quest.RewRepFaction2            = 0,
+    charter_quest.RewRepFaction3            = 0,
+    charter_quest.RewRepFaction4            = 0,
+    charter_quest.RewRepFaction5            = 0,
+    charter_quest.RewRepValue1              = 0,
+    charter_quest.RewRepValue2              = 0,
+    charter_quest.RewRepValue3              = 0,
+    charter_quest.RewRepValue4              = 0,
+    charter_quest.RewRepValue5              = 0,
 
-    RewXP                     = @QUEST_REWARD_XP,
-    RewOrReqMoney             = 0,
-    RewMoneyMaxLevel          = 0,
-    RewSpell                  = 0,
-    RewSpellCast              = 0,
-    RewMailTemplateId         = 0,
-    RewMailDelaySecs          = 0,
-    RewMailMoney              = 0,
+    charter_quest.RewXP                     = levels.stored_reward_xp,
+    charter_quest.RewOrReqMoney             = 0,
+    charter_quest.RewMoneyMaxLevel          = 0,
+    charter_quest.RewSpell                  = 0,
+    charter_quest.RewSpellCast              = 0,
+    charter_quest.RewMailTemplateId         = 0,
+    charter_quest.RewMailDelaySecs          = 0,
+    charter_quest.RewMailMoney              = 0,
 
-    PointMapId                = 0,
-    PointX                    = 0,
-    PointY                    = 0,
-    PointOpt                  = 0,
+    charter_quest.PointMapId                = 0,
+    charter_quest.PointX                    = 0,
+    charter_quest.PointY                    = 0,
+    charter_quest.PointOpt                  = 0,
 
-    DetailsEmote1             = 0,
-    DetailsEmote2             = 0,
-    DetailsEmote3             = 0,
-    DetailsEmote4             = 0,
-    DetailsEmoteDelay1        = 0,
-    DetailsEmoteDelay2        = 0,
-    DetailsEmoteDelay3        = 0,
-    DetailsEmoteDelay4        = 0,
-    IncompleteEmote           = 0,
-    CompleteEmote             = 0,
-    OfferRewardEmote1         = 0,
-    OfferRewardEmote2         = 0,
-    OfferRewardEmote3         = 0,
-    OfferRewardEmote4         = 0,
-    OfferRewardEmoteDelay1    = 0,
-    OfferRewardEmoteDelay2    = 0,
-    OfferRewardEmoteDelay3    = 0,
-    OfferRewardEmoteDelay4    = 0,
-    StartScript               = 0,
-    CompleteScript            = 0;
+    charter_quest.DetailsEmote1             = 0,
+    charter_quest.DetailsEmote2             = 0,
+    charter_quest.DetailsEmote3             = 0,
+    charter_quest.DetailsEmote4             = 0,
+    charter_quest.DetailsEmoteDelay1        = 0,
+    charter_quest.DetailsEmoteDelay2        = 0,
+    charter_quest.DetailsEmoteDelay3        = 0,
+    charter_quest.DetailsEmoteDelay4        = 0,
+    charter_quest.IncompleteEmote           = 0,
+    charter_quest.CompleteEmote             = 0,
+    charter_quest.OfferRewardEmote1         = 0,
+    charter_quest.OfferRewardEmote2         = 0,
+    charter_quest.OfferRewardEmote3         = 0,
+    charter_quest.OfferRewardEmote4         = 0,
+    charter_quest.OfferRewardEmoteDelay1    = 0,
+    charter_quest.OfferRewardEmoteDelay2    = 0,
+    charter_quest.OfferRewardEmoteDelay3    = 0,
+    charter_quest.OfferRewardEmoteDelay4    = 0,
+    charter_quest.StartScript               = 0,
+    charter_quest.CompleteScript            = 0;
 
+ALTER TABLE tmp_charter_quest DROP COLUMN charter_accept_level;
+ALTER TABLE tmp_charter_quest ADD PRIMARY KEY (entry);
 
 -- =====================================================================
 -- 6. INSTALL / REINSTALL THE FEATURE
@@ -635,25 +654,37 @@ SET
 -- When the explicit foreign-ID override is enabled, all relations using either
 -- configured ID are removed because the administrator chose to replace them.
 DELETE FROM creature_questrelation
-WHERE (id = @REGISTRAR_NPC_ID AND quest = @CHARTER_QUEST_ID)
+WHERE (
+        id = @REGISTRAR_NPC_ID
+        AND quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST
+      )
    OR (
         @ALLOW_FOREIGN_ID_REPLACEMENT = 1
-        AND (id = @REGISTRAR_NPC_ID OR quest = @CHARTER_QUEST_ID)
-   );
+        AND (
+            id = @REGISTRAR_NPC_ID
+            OR quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST
+        )
+      );
 
 DELETE FROM creature_involvedrelation
-WHERE (id = @REGISTRAR_NPC_ID AND quest = @CHARTER_QUEST_ID)
+WHERE (
+        id = @REGISTRAR_NPC_ID
+        AND quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST
+      )
    OR (
         @ALLOW_FOREIGN_ID_REPLACEMENT = 1
-        AND (id = @REGISTRAR_NPC_ID OR quest = @CHARTER_QUEST_ID)
-   );
+        AND (
+            id = @REGISTRAR_NPC_ID
+            OR quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST
+        )
+      );
 
 -- All spawns using the feature-owned NPC template are managed by this file.
 DELETE FROM creature
 WHERE id = @REGISTRAR_NPC_ID;
 
 DELETE FROM quest_template
-WHERE entry = @CHARTER_QUEST_ID;
+WHERE entry BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST;
 
 DELETE FROM playercreateinfo_item
 WHERE itemid = @CHARTER_ITEM_ID;
@@ -677,12 +708,15 @@ INSERT INTO quest_template
 SELECT *
 FROM tmp_charter_quest;
 
--- Connect the Registrar to the quest as both starter and finisher.
+-- Connect the Registrar to every level-specific quest variant as both
+-- starter and finisher. At runtime, only the exact-level variant is available.
 INSERT INTO creature_questrelation (id, quest)
-VALUES (@REGISTRAR_NPC_ID, @CHARTER_QUEST_ID);
+SELECT @REGISTRAR_NPC_ID, quest_id
+FROM tmp_charter_levels;
 
 INSERT INTO creature_involvedrelation (id, quest)
-VALUES (@REGISTRAR_NPC_ID, @CHARTER_QUEST_ID);
+SELECT @REGISTRAR_NPC_ID, quest_id
+FROM tmp_charter_levels;
 
 -- Install every enabled Registrar spawn in one readable, data-driven insert.
 INSERT INTO creature (
@@ -734,18 +768,32 @@ FROM tmp_charter_starter_combinations;
 
 SELECT
     @QUEST_XP_RATE AS configured_quest_xp_rate,
-    @START_LEVEL AS start_level,
+    @START_LEVEL AS minimum_supported_level,
+    (@TARGET_LEVEL - 1) AS maximum_supported_level,
     @TARGET_LEVEL AS target_level,
-    @MIN_ACCEPT_LEVEL AS minimum_accept_level,
-    @MAX_ACCEPT_LEVEL AS maximum_accept_level,
-    @QUEST_REWARD_XP AS stored_quest_reward_xp,
-    CEIL(@QUEST_REWARD_XP * @QUEST_XP_RATE) AS expected_effective_quest_xp;
+    @CHARTER_QUEST_ID AS first_quest_id,
+    @CHARTER_QUEST_ID_LAST AS last_quest_id,
+    @EXPECTED_QUEST_VARIANTS AS expected_quest_variants;
+
+-- One row per supported character level. expected_effective_quest_xp is
+-- equal to or slightly above base_xp_to_target because stored XP is rounded up
+-- before Rate.XP.Quest is applied.
+SELECT
+    accept_level,
+    quest_id,
+    base_xp_to_target,
+    stored_reward_xp,
+    CEIL(stored_reward_xp * @QUEST_XP_RATE) AS expected_effective_quest_xp
+FROM tmp_charter_levels
+ORDER BY accept_level;
 
 SELECT
     (SELECT COUNT(*) FROM item_template
         WHERE entry = @CHARTER_ITEM_ID) AS charter_items,
     (SELECT COUNT(*) FROM quest_template
-        WHERE entry = @CHARTER_QUEST_ID) AS charter_quests,
+        WHERE entry BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST)
+        AS charter_quest_variants,
+    @EXPECTED_QUEST_VARIANTS AS expected_quest_variants,
     (SELECT COUNT(*) FROM creature_template
         WHERE entry = @REGISTRAR_NPC_ID) AS registrar_templates,
     (SELECT COUNT(*) FROM creature
@@ -753,10 +801,12 @@ SELECT
     @EXPECTED_REGISTRAR_SPAWNS AS expected_registrar_spawns,
     (SELECT COUNT(*) FROM creature_questrelation
         WHERE id = @REGISTRAR_NPC_ID
-          AND quest = @CHARTER_QUEST_ID) AS quest_starter_relations,
+          AND quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST)
+        AS quest_starter_relations,
     (SELECT COUNT(*) FROM creature_involvedrelation
         WHERE id = @REGISTRAR_NPC_ID
-          AND quest = @CHARTER_QUEST_ID) AS quest_finisher_relations,
+          AND quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST)
+        AS quest_finisher_relations,
     (SELECT COUNT(*) FROM playercreateinfo_item
         WHERE itemid = @CHARTER_ITEM_ID) AS charter_starter_assignments,
     @EXPECTED_STARTER_ASSIGNMENTS AS expected_charter_assignments;
@@ -767,17 +817,20 @@ SELECT
         WHEN (SELECT COUNT(*) FROM item_template
               WHERE entry = @CHARTER_ITEM_ID) = 1
          AND (SELECT COUNT(*) FROM quest_template
-              WHERE entry = @CHARTER_QUEST_ID) = 1
+              WHERE entry BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST)
+                = @EXPECTED_QUEST_VARIANTS
          AND (SELECT COUNT(*) FROM creature_template
               WHERE entry = @REGISTRAR_NPC_ID) = 1
          AND (SELECT COUNT(*) FROM creature
               WHERE id = @REGISTRAR_NPC_ID) = @EXPECTED_REGISTRAR_SPAWNS
          AND (SELECT COUNT(*) FROM creature_questrelation
               WHERE id = @REGISTRAR_NPC_ID
-                AND quest = @CHARTER_QUEST_ID) = 1
+                AND quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST)
+                = @EXPECTED_QUEST_VARIANTS
          AND (SELECT COUNT(*) FROM creature_involvedrelation
               WHERE id = @REGISTRAR_NPC_ID
-                AND quest = @CHARTER_QUEST_ID) = 1
+                AND quest BETWEEN @CHARTER_QUEST_ID AND @CHARTER_QUEST_ID_LAST)
+                = @EXPECTED_QUEST_VARIANTS
          AND (SELECT COUNT(*) FROM playercreateinfo_item
               WHERE itemid = @CHARTER_ITEM_ID) = @EXPECTED_STARTER_ASSIGNMENTS
         THEN 'INSTALLATION OK'
@@ -796,7 +849,6 @@ WHERE itemid = @CHARTER_ITEM_ID
 GROUP BY race, `class`, itemid
 HAVING COUNT(*) > 1;
 
-
 -- =====================================================================
 -- 8. CLEANUP
 -- =====================================================================
@@ -804,5 +856,6 @@ HAVING COUNT(*) > 1;
 DROP TEMPORARY TABLE IF EXISTS tmp_charter_item;
 DROP TEMPORARY TABLE IF EXISTS tmp_charter_npc;
 DROP TEMPORARY TABLE IF EXISTS tmp_charter_quest;
+DROP TEMPORARY TABLE IF EXISTS tmp_charter_levels;
 DROP TEMPORARY TABLE IF EXISTS tmp_charter_starter_combinations;
 DROP TEMPORARY TABLE IF EXISTS tmp_charter_spawns;

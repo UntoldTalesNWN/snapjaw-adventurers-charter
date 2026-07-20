@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0
+
+- Added one exact-level Charter quest variant for every supported level below the target level
+- Changed the default behavior so characters at levels 1 through 14 can use the Charter to reach level 15
+- Added consecutive quest-ID range validation and verification
+- Documented that mounts and Apprentice Riding belong to the separate Snapjaw Starter Package
+
 ## 1.1.0
 
 - Removed optional starter-bag management from the Adventurer's Charter module
