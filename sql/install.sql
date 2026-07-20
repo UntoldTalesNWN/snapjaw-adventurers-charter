@@ -8,7 +8,6 @@ USE tw_world;
 -- FEATURE
 --   Every newly created character receives:
 --     * Adventurer's Charter
---     * Optional Portable Pocket Dimension (36-slot bag)
 --
 --   The Charter starts and completes a simple hand-in quest at an
 --   Expedition Registrar. The reward is calculated to provide enough
@@ -16,7 +15,7 @@ USE tw_world;
 --
 -- IMPORTANT
 --   * QUEST_XP_RATE must match Rate.XP.Quest in mangosd.conf.
---   * Starter items affect newly created characters only.
+--   * The Charter starter assignment affects newly created characters only.
 --   * Stop the world server before installing database changes.
 --   * The TurtleWoW world tables used here are commonly MyISAM tables.
 --     MyISAM does not provide transactional rollback, so this installer
@@ -53,13 +52,9 @@ SET @CHARTER_ITEM_ID     := 900001;
 SET @CHARTER_QUEST_ID    := 900001;
 SET @REGISTRAR_NPC_ID    := 900001;
 
--- Starter-bag behavior:
---   MANAGE = 1, GIVE = 1  -> ensure every valid new character gets the bag
---   MANAGE = 1, GIVE = 0  -> remove this bag from all starter assignments
---   MANAGE = 0            -> do not touch existing assignments for this bag
-SET @MANAGE_STARTER_BAG  := 1;
-SET @GIVE_STARTER_BAG    := 1;
-SET @STARTER_BAG_ITEM_ID := 50004;
+-- This standalone module intentionally does not manage starter bags.
+-- Keep bag assignments in the main Snapjaw Starter Package or another
+-- dedicated module so there is only one owner for those rows.
 
 -- Safety override. Leave at 0.
 -- Set to 1 only when deliberately replacing unrelated rows that already use
@@ -183,16 +178,6 @@ BEGIN
             SET MESSAGE_TEXT = 'Adventurers Charter: quest acceptance levels are invalid.';
     END IF;
 
-    IF @MANAGE_STARTER_BAG IS NULL OR @MANAGE_STARTER_BAG NOT IN (0, 1) THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Adventurers Charter: MANAGE_STARTER_BAG must be 0 or 1.';
-    END IF;
-
-    IF @GIVE_STARTER_BAG IS NULL OR @GIVE_STARTER_BAG NOT IN (0, 1) THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Adventurers Charter: GIVE_STARTER_BAG must be 0 or 1.';
-    END IF;
-
     IF @ALLOW_FOREIGN_ID_REPLACEMENT IS NULL
        OR @ALLOW_FOREIGN_ID_REPLACEMENT NOT IN (0, 1) THEN
         SIGNAL SQLSTATE '45000'
@@ -214,11 +199,6 @@ BEGIN
        OR @REGISTRAR_NPC_ID = @SOURCE_NPC_ID THEN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = 'Adventurers Charter: a custom ID must not equal its source template ID.';
-    END IF;
-
-    IF @CHARTER_ITEM_ID = @STARTER_BAG_ITEM_ID THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'Adventurers Charter: charter and starter bag must use different item IDs.';
     END IF;
 
     -- Required source templates must exist exactly once.
@@ -256,21 +236,6 @@ BEGIN
             ' was not found exactly once.'
         );
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_message;
-    END IF;
-
-    -- The optional bag must exist when this installer is asked to grant it.
-    IF @MANAGE_STARTER_BAG = 1 AND @GIVE_STARTER_BAG = 1 THEN
-        SELECT COUNT(*) INTO v_source_count
-        FROM item_template
-        WHERE entry = @STARTER_BAG_ITEM_ID;
-
-        IF v_source_count <> 1 THEN
-            SET v_message = CONCAT(
-                'Adventurers Charter: starter bag item ', @STARTER_BAG_ITEM_ID,
-                ' was not found exactly once.'
-            );
-            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_message;
-        END IF;
     END IF;
 
     -- playercreateinfo is the canonical list of valid race/class combinations.
@@ -763,34 +728,9 @@ SELECT
     1
 FROM tmp_charter_starter_combinations;
 
--- Manage the optional starter bag only when explicitly enabled.
--- Unlike the old behavior, MANAGE = 1 and GIVE = 0 really removes previously
--- installed starter-bag assignments.
-DELETE FROM playercreateinfo_item
-WHERE itemid = @STARTER_BAG_ITEM_ID
-  AND @MANAGE_STARTER_BAG = 1;
-
-INSERT INTO playercreateinfo_item (race, `class`, itemid, amount)
-SELECT
-    race,
-    `class`,
-    @STARTER_BAG_ITEM_ID,
-    1
-FROM tmp_charter_starter_combinations
-WHERE @MANAGE_STARTER_BAG = 1
-  AND @GIVE_STARTER_BAG = 1;
-
-
 -- =====================================================================
 -- 7. VERIFICATION SUMMARY
 -- =====================================================================
-
-SET @EXPECTED_BAG_ASSIGNMENTS :=
-    CASE
-        WHEN @MANAGE_STARTER_BAG = 0 THEN NULL
-        WHEN @GIVE_STARTER_BAG = 1 THEN @EXPECTED_STARTER_ASSIGNMENTS
-        ELSE 0
-    END;
 
 SELECT
     @QUEST_XP_RATE AS configured_quest_xp_rate,
@@ -819,12 +759,7 @@ SELECT
           AND quest = @CHARTER_QUEST_ID) AS quest_finisher_relations,
     (SELECT COUNT(*) FROM playercreateinfo_item
         WHERE itemid = @CHARTER_ITEM_ID) AS charter_starter_assignments,
-    @EXPECTED_STARTER_ASSIGNMENTS AS expected_charter_assignments,
-    @MANAGE_STARTER_BAG AS bag_management_enabled,
-    @GIVE_STARTER_BAG AS bag_grant_enabled,
-    (SELECT COUNT(*) FROM playercreateinfo_item
-        WHERE itemid = @STARTER_BAG_ITEM_ID) AS bag_starter_assignments,
-    @EXPECTED_BAG_ASSIGNMENTS AS expected_bag_assignments;
+    @EXPECTED_STARTER_ASSIGNMENTS AS expected_charter_assignments;
 
 -- Expected result: INSTALLATION OK.
 SELECT
@@ -845,11 +780,6 @@ SELECT
                 AND quest = @CHARTER_QUEST_ID) = 1
          AND (SELECT COUNT(*) FROM playercreateinfo_item
               WHERE itemid = @CHARTER_ITEM_ID) = @EXPECTED_STARTER_ASSIGNMENTS
-         AND (
-              @MANAGE_STARTER_BAG = 0
-              OR (SELECT COUNT(*) FROM playercreateinfo_item
-                  WHERE itemid = @STARTER_BAG_ITEM_ID) = @EXPECTED_BAG_ASSIGNMENTS
-         )
         THEN 'INSTALLATION OK'
         ELSE 'CHECK THE VERIFICATION COUNTS ABOVE'
     END AS installation_status;
@@ -863,7 +793,6 @@ SELECT
     COUNT(*) AS duplicate_count
 FROM playercreateinfo_item
 WHERE itemid = @CHARTER_ITEM_ID
-   OR (@MANAGE_STARTER_BAG = 1 AND itemid = @STARTER_BAG_ITEM_ID)
 GROUP BY race, `class`, itemid
 HAVING COUNT(*) > 1;
 
